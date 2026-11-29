@@ -11,8 +11,21 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <stdarg.h>
 
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_jni_hooked = false;
+
+// Simpan MethodID sensitif yang dicari oleh .so target lewat JNI
+static jmethodID g_mid_isMultiWindow = nullptr;
+static jmethodID g_mid_isPiP = nullptr;
+static jmethodID g_mid_hasWindowFocus = nullptr;
+static jmethodID g_mid_getInt = nullptr;
+static jmethodID g_mid_getString = nullptr;
+static jmethodID g_mid_getLockTaskState = nullptr;
+static jmethodID g_mid_isInLockTask = nullptr;
+static jmethodID g_mid_hasTransport = nullptr;
+static jmethodID g_mid_isDebugger = nullptr;
 
 static bool is_sensitive_path(const char *path) {
     if (!path) return false;
@@ -29,7 +42,7 @@ static bool is_sensitive_path(const char *path) {
 }
 
 // ============================================================
-// FUNGSI PENGGANTI (HOOKED LIBC & LINKER)
+// 1. HOOK LIBC (PROPERTIES, FILESYSTEM, /PROC, PTRACE)
 // ============================================================
 
 static int hooked_system_property_get(const char *name, char *value) {
@@ -92,9 +105,120 @@ static int hooked_access(const char *pathname, int mode) {
     return orig ? orig(pathname, mode) : -1;
 }
 
+static char *hooked_fgets(char *s, int size, FILE *stream) {
+    typedef char *(*orig_t)(char *, int, FILE *);
+    static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "fgets");
+    char *res = orig ? orig(s, size, stream) : nullptr;
+    if (res) {
+        // Samarkan TracerPid di /proc/self/status
+        if (strncmp(res, "TracerPid:", 10) == 0) {
+            snprintf(res, size, "TracerPid:\t0\n");
+        }
+        // Samarkan baris mencurigakan di /proc/self/maps
+        if (strstr(res, "frida") || strstr(res, "xposed") ||
+            strstr(res, "lsposed") || strstr(res, "kestrel")) {
+            snprintf(res, size, "00000000-00000000 ---p 00000000 00:00 0 \n");
+        }
+    }
+    return res;
+}
+
 static long hooked_ptrace(int request, pid_t pid, void *addr, void *data) {
     return 0;
 }
+
+// ============================================================
+// 2. HOOK JNIENV (MENANGKAP PEMANGGILAN JAVA DARI DALAM .SO)
+// ============================================================
+
+static jmethodID (*orig_GetMethodID)(JNIEnv *, jclass, const char *, const char *) = nullptr;
+static jmethodID (*orig_GetStaticMethodID)(JNIEnv *, jclass, const char *, const char *) = nullptr;
+static jboolean (*orig_CallBooleanMethodV)(JNIEnv *, jobject, jmethodID, va_list) = nullptr;
+static jint (*orig_CallIntMethodV)(JNIEnv *, jobject, jmethodID, va_list) = nullptr;
+static jint (*orig_CallStaticIntMethodV)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
+static jobject (*orig_CallStaticObjectMethodV)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
+
+static jmethodID hooked_GetMethodID(JNIEnv *env, jclass clazz, const char *name, const char *sig) {
+    jmethodID mid = orig_GetMethodID(env, clazz, name, sig);
+    if (mid && name) {
+        if (strcmp(name, "isInMultiWindowMode") == 0) g_mid_isMultiWindow = mid;
+        else if (strcmp(name, "isInPictureInPictureMode") == 0) g_mid_isPiP = mid;
+        else if (strcmp(name, "hasWindowFocus") == 0) g_mid_hasWindowFocus = mid;
+        else if (strcmp(name, "getLockTaskModeState") == 0) g_mid_getLockTaskState = mid;
+        else if (strcmp(name, "isInLockTaskMode") == 0) g_mid_isInLockTask = mid;
+        else if (strcmp(name, "hasTransport") == 0) g_mid_hasTransport = mid;
+    }
+    return mid;
+}
+
+static jmethodID hooked_GetStaticMethodID(JNIEnv *env, jclass clazz, const char *name, const char *sig) {
+    jmethodID mid = orig_GetStaticMethodID(env, clazz, name, sig);
+    if (mid && name) {
+        if (strcmp(name, "getInt") == 0) g_mid_getInt = mid;
+        else if (strcmp(name, "getString") == 0) g_mid_getString = mid;
+        else if (strcmp(name, "isDebuggerConnected") == 0) g_mid_isDebugger = mid;
+    }
+    return mid;
+}
+
+static jboolean hooked_CallBooleanMethodV(JNIEnv *env, jobject obj, jmethodID methodID, va_list args) {
+    if (methodID == g_mid_isMultiWindow || methodID == g_mid_isPiP || methodID == g_mid_hasTransport) {
+        return JNI_FALSE;
+    }
+    if (methodID == g_mid_hasWindowFocus || methodID == g_mid_isInLockTask) {
+        return JNI_TRUE;
+    }
+    return orig_CallBooleanMethodV(env, obj, methodID, args);
+}
+
+static jint hooked_CallIntMethodV(JNIEnv *env, jobject obj, jmethodID methodID, va_list args) {
+    if (methodID == g_mid_getLockTaskState) {
+        return 1; // LOCK_TASK_MODE_LOCKED
+    }
+    return orig_CallIntMethodV(env, obj, methodID, args);
+}
+
+static jint hooked_CallStaticIntMethodV(JNIEnv *env, jclass clazz, jmethodID methodID, va_list args) {
+    if (methodID == g_mid_getInt) {
+        return 0; // development_settings_enabled / adb_enabled -> 0
+    }
+    return orig_CallStaticIntMethodV(env, clazz, methodID, args);
+}
+
+static jobject hooked_CallStaticObjectMethodV(JNIEnv *env, jclass clazz, jmethodID methodID, va_list args) {
+    if (methodID == g_mid_getString) {
+        return env->NewStringUTF("0");
+    }
+    return orig_CallStaticObjectMethodV(env, clazz, methodID, args);
+}
+
+static void install_jni_hooks(JNIEnv *env) {
+    if (g_jni_hooked || !env || !env->functions) return;
+    JNINativeInterface *table = const_cast<JNINativeInterface *>(env->functions);
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)table & ~(page_size - 1);
+    size_t len = sizeof(JNINativeInterface) + page_size;
+    if (mprotect((void *)start, len, PROT_READ | PROT_WRITE) == 0) {
+        orig_GetMethodID = table->GetMethodID;
+        orig_GetStaticMethodID = table->GetStaticMethodID;
+        orig_CallBooleanMethodV = table->CallBooleanMethodV;
+        orig_CallIntMethodV = table->CallIntMethodV;
+        orig_CallStaticIntMethodV = table->CallStaticIntMethodV;
+        orig_CallStaticObjectMethodV = table->CallStaticObjectMethodV;
+
+        table->GetMethodID = hooked_GetMethodID;
+        table->GetStaticMethodID = hooked_GetStaticMethodID;
+        table->CallBooleanMethodV = hooked_CallBooleanMethodV;
+        table->CallIntMethodV = hooked_CallIntMethodV;
+        table->CallStaticIntMethodV = hooked_CallStaticIntMethodV;
+        table->CallStaticObjectMethodV = hooked_CallStaticObjectMethodV;
+        g_jni_hooked = true;
+    }
+}
+
+// ============================================================
+// 3. PLT/GOT PATCHER + DLOPEN INTERCEPTOR
+// ============================================================
 
 static void refresh_all_hooks();
 
@@ -118,10 +242,6 @@ static void *hooked_android_dlopen_ext(const char *filename, int flag, const voi
     return handle;
 }
 
-// ============================================================
-// MESIN PLT/GOT PATCHER (ARM64 & ARMV7)
-// ============================================================
-
 struct HookEntry {
     const char *sym_name;
     void *new_func;
@@ -132,6 +252,7 @@ static HookEntry g_hooks[] = {
     {"openat",                (void *)hooked_openat},
     {"fopen",                 (void *)hooked_fopen},
     {"access",                (void *)hooked_access},
+    {"fgets",                 (void *)hooked_fgets},
     {"ptrace",                (void *)hooked_ptrace},
     {"dlopen",                (void *)hooked_dlopen},
     {"android_dlopen_ext",    (void *)hooked_android_dlopen_ext},
@@ -149,7 +270,6 @@ static void patch_got_slot(void **got_addr, void *new_func) {
 
 static int phdr_callback(struct dl_phdr_info *info, size_t size, void *data) {
     if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
-    // Abaikan library sistem dan library kita sendiri
     if (strstr(info->dlpi_name, "libkestrel_native.so") ||
         strncmp(info->dlpi_name, "/system/", 8) == 0 ||
         strncmp(info->dlpi_name, "/apex/", 6) == 0 ||
@@ -221,10 +341,15 @@ static void refresh_all_hooks() {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_kestrel_bypass_ExamBypass_nativeRefreshHooks(JNIEnv *env, jclass clazz) {
+    install_jni_hooks(env);
     refresh_all_hooks();
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    JNIEnv *env = nullptr;
+    if (vm && vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_OK && env) {
+        install_jni_hooks(env);
+    }
     refresh_all_hooks();
     return JNI_VERSION_1_6;
 }
