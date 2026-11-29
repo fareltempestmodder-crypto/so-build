@@ -14,10 +14,16 @@
 #include <pthread.h>
 #include <stdarg.h>
 
+#if defined(__LP64__)
+#define KESTREL_R_SYM(info) ELF64_R_SYM(info)
+#else
+#define KESTREL_R_SYM(info) ELF32_R_SYM(info)
+#endif
+
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_jni_hooked = false;
 
-// Simpan MethodID sensitif yang dicari oleh .so target lewat JNI
+// MethodID sensitif yang dicari oleh .so target lewat JNI
 static jmethodID g_mid_isMultiWindow = nullptr;
 static jmethodID g_mid_isPiP = nullptr;
 static jmethodID g_mid_hasWindowFocus = nullptr;
@@ -186,6 +192,16 @@ static int hooked_faccessat(int dirfd, const char *pathname, int mode, int flags
     return orig ? orig(dirfd, pathname, mode, flags) : -1;
 }
 
+static int hooked_stat(const char *pathname, struct stat *statbuf) {
+    if (is_sensitive_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    typedef int (*orig_t)(const char *, struct stat *);
+    static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "stat");
+    return orig ? orig(pathname, statbuf) : -1;
+}
+
 static char *hooked_fgets(char *s, int size, FILE *stream) {
     typedef char *(*orig_t)(char *, int, FILE *);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "fgets");
@@ -348,6 +364,7 @@ static HookEntry g_hooks[] = {
     {"fopen",                 (void *)hooked_fopen},
     {"access",                (void *)hooked_access},
     {"faccessat",             (void *)hooked_faccessat},
+    {"stat",                  (void *)hooked_stat},
     {"fgets",                 (void *)hooked_fgets},
     {"ptrace",                (void *)hooked_ptrace},
     {"dlopen",                (void *)hooked_dlopen},
@@ -406,7 +423,7 @@ static int phdr_callback(struct dl_phdr_info *info, size_t size, void *data) {
         const ElfW(Rela) *rela = (const ElfW(Rela) *)jmprel;
         size_t count = pltrelsz / sizeof(ElfW(Rela));
         for (size_t i = 0; i < count; i++) {
-            uint32_t sym_idx = ELF64_R_SYM(rela[i].r_info);
+            uint32_t sym_idx = KESTREL_R_SYM(rela[i].r_info);
             const char *name = strtab + symtab[sym_idx].st_name;
             for (size_t h = 0; h < hook_count; h++) {
                 if (strcmp(name, g_hooks[h].sym_name) == 0) {
@@ -418,7 +435,7 @@ static int phdr_callback(struct dl_phdr_info *info, size_t size, void *data) {
         const ElfW(Rel) *rel = (const ElfW(Rel) *)jmprel;
         size_t count = pltrelsz / sizeof(ElfW(Rel));
         for (size_t i = 0; i < count; i++) {
-            uint32_t sym_idx = ELF32_R_SYM(rel[i].r_info);
+            uint32_t sym_idx = KESTREL_R_SYM(rel[i].r_info);
             const char *name = strtab + symtab[sym_idx].st_name;
             for (size_t h = 0; h < hook_count; h++) {
                 if (strcmp(name, g_hooks[h].sym_name) == 0) {
