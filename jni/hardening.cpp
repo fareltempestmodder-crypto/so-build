@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <stdarg.h>
 
@@ -26,6 +27,7 @@ static jmethodID g_mid_getLockTaskState = nullptr;
 static jmethodID g_mid_isInLockTask = nullptr;
 static jmethodID g_mid_hasTransport = nullptr;
 static jmethodID g_mid_isDebugger = nullptr;
+static jmethodID g_mid_hasSigningCert = nullptr;
 
 static bool is_sensitive_path(const char *path) {
     if (!path) return false;
@@ -39,6 +41,49 @@ static bool is_sensitive_path(const char *path) {
            strstr(path, "substrate") != nullptr ||
            strstr(path, "riru") != nullptr ||
            strstr(path, "zygisk") != nullptr;
+}
+
+static bool is_proc_self_target(const char *path) {
+    if (!path) return false;
+    return strcmp(path, "/proc/self/maps") == 0 ||
+           strcmp(path, "/proc/self/smaps") == 0 ||
+           strcmp(path, "/proc/self/status") == 0 ||
+           strcmp(path, "/proc/self/task/status") == 0;
+}
+
+static int create_clean_proc_fd(const char *pathname) {
+#ifdef __NR_memfd_create
+    int mfd = (int)syscall(__NR_memfd_create, "jit-cache", 0);
+    if (mfd < 0) return -1;
+
+    typedef FILE *(*fopen_t)(const char *, const char *);
+    static fopen_t real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
+    FILE *fp = real_fopen ? real_fopen(pathname, "r") : nullptr;
+    if (!fp) {
+        close(mfd);
+        return -1;
+    }
+
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "TracerPid:", 10) == 0) {
+            const char *clean = "TracerPid:\t0\n";
+            write(mfd, clean, strlen(clean));
+            continue;
+        }
+        if (strstr(line, "frida") || strstr(line, "xposed") ||
+            strstr(line, "lsposed") || strstr(line, "hardening") ||
+            strstr(line, "kestrel")) {
+            continue;
+        }
+        write(mfd, line, strlen(line));
+    }
+    fclose(fp);
+    lseek(mfd, 0, SEEK_SET);
+    return mfd;
+#else
+    return -1;
+#endif
 }
 
 // ============================================================
@@ -75,10 +120,28 @@ static int hooked_system_property_get(const char *name, char *value) {
     return orig ? orig(name, value) : 0;
 }
 
+static int hooked_open(const char *pathname, int flags, mode_t mode) {
+    if (is_sensitive_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (is_proc_self_target(pathname)) {
+        int clean_fd = create_clean_proc_fd(pathname);
+        if (clean_fd >= 0) return clean_fd;
+    }
+    typedef int (*orig_t)(const char *, int, mode_t);
+    static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "open");
+    return orig ? orig(pathname, flags, mode) : -1;
+}
+
 static int hooked_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
     if (is_sensitive_path(pathname)) {
         errno = ENOENT;
         return -1;
+    }
+    if (is_proc_self_target(pathname)) {
+        int clean_fd = create_clean_proc_fd(pathname);
+        if (clean_fd >= 0) return clean_fd;
     }
     typedef int (*orig_t)(int, const char *, int, mode_t);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "openat");
@@ -89,6 +152,14 @@ static FILE *hooked_fopen(const char *pathname, const char *mode) {
     if (is_sensitive_path(pathname)) {
         errno = ENOENT;
         return nullptr;
+    }
+    if (is_proc_self_target(pathname)) {
+        int clean_fd = create_clean_proc_fd(pathname);
+        if (clean_fd >= 0) {
+            FILE *fp = fdopen(clean_fd, "r");
+            if (fp) return fp;
+            close(clean_fd);
+        }
     }
     typedef FILE *(*orig_t)(const char *, const char *);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "fopen");
@@ -105,18 +176,26 @@ static int hooked_access(const char *pathname, int mode) {
     return orig ? orig(pathname, mode) : -1;
 }
 
+static int hooked_faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (is_sensitive_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    typedef int (*orig_t)(int, const char *, int, int);
+    static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "faccessat");
+    return orig ? orig(dirfd, pathname, mode, flags) : -1;
+}
+
 static char *hooked_fgets(char *s, int size, FILE *stream) {
     typedef char *(*orig_t)(char *, int, FILE *);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "fgets");
     char *res = orig ? orig(s, size, stream) : nullptr;
     if (res) {
-        // Samarkan TracerPid di /proc/self/status
         if (strncmp(res, "TracerPid:", 10) == 0) {
             snprintf(res, size, "TracerPid:\t0\n");
-        }
-        // Samarkan baris mencurigakan di /proc/self/maps
-        if (strstr(res, "frida") || strstr(res, "xposed") ||
-            strstr(res, "lsposed") || strstr(res, "kestrel")) {
+        } else if (strstr(res, "frida") || strstr(res, "xposed") ||
+                   strstr(res, "lsposed") || strstr(res, "hardening") ||
+                   strstr(res, "kestrel")) {
             snprintf(res, size, "00000000-00000000 ---p 00000000 00:00 0 \n");
         }
     }
@@ -135,6 +214,7 @@ static jmethodID (*orig_GetMethodID)(JNIEnv *, jclass, const char *, const char 
 static jmethodID (*orig_GetStaticMethodID)(JNIEnv *, jclass, const char *, const char *) = nullptr;
 static jboolean (*orig_CallBooleanMethodV)(JNIEnv *, jobject, jmethodID, va_list) = nullptr;
 static jint (*orig_CallIntMethodV)(JNIEnv *, jobject, jmethodID, va_list) = nullptr;
+static jboolean (*orig_CallStaticBooleanMethodV)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
 static jint (*orig_CallStaticIntMethodV)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
 static jobject (*orig_CallStaticObjectMethodV)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
 
@@ -147,6 +227,7 @@ static jmethodID hooked_GetMethodID(JNIEnv *env, jclass clazz, const char *name,
         else if (strcmp(name, "getLockTaskModeState") == 0) g_mid_getLockTaskState = mid;
         else if (strcmp(name, "isInLockTaskMode") == 0) g_mid_isInLockTask = mid;
         else if (strcmp(name, "hasTransport") == 0) g_mid_hasTransport = mid;
+        else if (strcmp(name, "hasSigningCertificate") == 0) g_mid_hasSigningCert = mid;
     }
     return mid;
 }
@@ -165,7 +246,7 @@ static jboolean hooked_CallBooleanMethodV(JNIEnv *env, jobject obj, jmethodID me
     if (methodID == g_mid_isMultiWindow || methodID == g_mid_isPiP || methodID == g_mid_hasTransport) {
         return JNI_FALSE;
     }
-    if (methodID == g_mid_hasWindowFocus || methodID == g_mid_isInLockTask) {
+    if (methodID == g_mid_hasWindowFocus || methodID == g_mid_isInLockTask || methodID == g_mid_hasSigningCert) {
         return JNI_TRUE;
     }
     return orig_CallBooleanMethodV(env, obj, methodID, args);
@@ -173,14 +254,21 @@ static jboolean hooked_CallBooleanMethodV(JNIEnv *env, jobject obj, jmethodID me
 
 static jint hooked_CallIntMethodV(JNIEnv *env, jobject obj, jmethodID methodID, va_list args) {
     if (methodID == g_mid_getLockTaskState) {
-        return 1; // LOCK_TASK_MODE_LOCKED
+        return 1;
     }
     return orig_CallIntMethodV(env, obj, methodID, args);
 }
 
+static jboolean hooked_CallStaticBooleanMethodV(JNIEnv *env, jclass clazz, jmethodID methodID, va_list args) {
+    if (methodID == g_mid_isDebugger) {
+        return JNI_FALSE;
+    }
+    return orig_CallStaticBooleanMethodV(env, clazz, methodID, args);
+}
+
 static jint hooked_CallStaticIntMethodV(JNIEnv *env, jclass clazz, jmethodID methodID, va_list args) {
     if (methodID == g_mid_getInt) {
-        return 0; // development_settings_enabled / adb_enabled -> 0
+        return 0;
     }
     return orig_CallStaticIntMethodV(env, clazz, methodID, args);
 }
@@ -203,6 +291,7 @@ static void install_jni_hooks(JNIEnv *env) {
         orig_GetStaticMethodID = table->GetStaticMethodID;
         orig_CallBooleanMethodV = table->CallBooleanMethodV;
         orig_CallIntMethodV = table->CallIntMethodV;
+        orig_CallStaticBooleanMethodV = table->CallStaticBooleanMethodV;
         orig_CallStaticIntMethodV = table->CallStaticIntMethodV;
         orig_CallStaticObjectMethodV = table->CallStaticObjectMethodV;
 
@@ -210,6 +299,7 @@ static void install_jni_hooks(JNIEnv *env) {
         table->GetStaticMethodID = hooked_GetStaticMethodID;
         table->CallBooleanMethodV = hooked_CallBooleanMethodV;
         table->CallIntMethodV = hooked_CallIntMethodV;
+        table->CallStaticBooleanMethodV = hooked_CallStaticBooleanMethodV;
         table->CallStaticIntMethodV = hooked_CallStaticIntMethodV;
         table->CallStaticObjectMethodV = hooked_CallStaticObjectMethodV;
         g_jni_hooked = true;
@@ -226,7 +316,9 @@ static void *hooked_dlopen(const char *filename, int flag) {
     typedef void *(*orig_t)(const char *, int);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "dlopen");
     void *handle = orig ? orig(filename, flag) : nullptr;
-    if (handle && filename && !strstr(filename, "libkestrel_native.so")) {
+    if (handle && filename &&
+        !strstr(filename, "libhardening.so") &&
+        !strstr(filename, "libkestrel_native.so")) {
         refresh_all_hooks();
     }
     return handle;
@@ -236,7 +328,9 @@ static void *hooked_android_dlopen_ext(const char *filename, int flag, const voi
     typedef void *(*orig_t)(const char *, int, const void *);
     static orig_t orig = (orig_t)dlsym(RTLD_NEXT, "android_dlopen_ext");
     void *handle = orig ? orig(filename, flag, extinfo) : nullptr;
-    if (handle && filename && !strstr(filename, "libkestrel_native.so")) {
+    if (handle && filename &&
+        !strstr(filename, "libhardening.so") &&
+        !strstr(filename, "libkestrel_native.so")) {
         refresh_all_hooks();
     }
     return handle;
@@ -249,9 +343,11 @@ struct HookEntry {
 
 static HookEntry g_hooks[] = {
     {"__system_property_get", (void *)hooked_system_property_get},
+    {"open",                  (void *)hooked_open},
     {"openat",                (void *)hooked_openat},
     {"fopen",                 (void *)hooked_fopen},
     {"access",                (void *)hooked_access},
+    {"faccessat",             (void *)hooked_faccessat},
     {"fgets",                 (void *)hooked_fgets},
     {"ptrace",                (void *)hooked_ptrace},
     {"dlopen",                (void *)hooked_dlopen},
@@ -270,7 +366,8 @@ static void patch_got_slot(void **got_addr, void *new_func) {
 
 static int phdr_callback(struct dl_phdr_info *info, size_t size, void *data) {
     if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
-    if (strstr(info->dlpi_name, "libkestrel_native.so") ||
+    if (strstr(info->dlpi_name, "libhardening.so") ||
+        strstr(info->dlpi_name, "libkestrel_native.so") ||
         strncmp(info->dlpi_name, "/system/", 8) == 0 ||
         strncmp(info->dlpi_name, "/apex/", 6) == 0 ||
         strncmp(info->dlpi_name, "/vendor/", 8) == 0) {
